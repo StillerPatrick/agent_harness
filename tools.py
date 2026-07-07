@@ -1,5 +1,7 @@
 import json
 import re
+import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -298,3 +300,88 @@ class FileTools:
 
     def _relative_path(self, path: Path) -> str:
         return str(path.relative_to(self.workspace_root))
+
+
+class CliTools:
+    """
+    CLI command tools scoped to a single workspace root.
+    """
+
+    def __init__(self, workspace_root: str | Path = "."):
+        self.workspace_root = Path(workspace_root).resolve()
+
+    def run_cli_command(
+        self,
+        command: str,
+        cwd: str = ".",
+        timeout_seconds: int = 30,
+    ) -> dict[str, Any]:
+        """
+        Run a CLI command from inside the workspace and return stdout, stderr,
+        and the exit code. Use this for checks, tests, file inspection, and
+        project-local commands.
+        """
+        started_at = time.monotonic()
+        timeout_seconds = max(1, min(timeout_seconds, 120))
+
+        try:
+            working_directory = self._resolve_workspace_path(cwd)
+            if not working_directory.is_dir():
+                return {
+                    "command": command,
+                    "cwd": cwd,
+                    "error": "cwd must be an existing directory inside the workspace.",
+                }
+
+            completed = subprocess.run(
+                command,
+                cwd=working_directory,
+                shell=True,
+                text=True,
+                capture_output=True,
+                timeout=timeout_seconds,
+            )
+            return {
+                "command": command,
+                "cwd": self._relative_path(working_directory),
+                "exit_code": completed.returncode,
+                "stdout": self._truncate(completed.stdout),
+                "stderr": self._truncate(completed.stderr),
+                "duration_seconds": round(time.monotonic() - started_at, 3),
+                "timed_out": False,
+            }
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "command": command,
+                "cwd": cwd,
+                "exit_code": None,
+                "stdout": self._truncate(exc.stdout or ""),
+                "stderr": self._truncate(exc.stderr or ""),
+                "duration_seconds": round(time.monotonic() - started_at, 3),
+                "timed_out": True,
+                "error": f"Command timed out after {timeout_seconds} seconds.",
+            }
+        except Exception as exc:
+            return {
+                "command": command,
+                "cwd": cwd,
+                "error": str(exc),
+            }
+
+    def _resolve_workspace_path(self, path: str) -> Path:
+        directory = (self.workspace_root / path).resolve()
+        try:
+            directory.relative_to(self.workspace_root)
+        except ValueError as exc:
+            raise ValueError("cwd must stay inside the workspace root.") from exc
+        return directory
+
+    def _relative_path(self, path: Path) -> str:
+        return str(path.relative_to(self.workspace_root)) or "."
+
+    def _truncate(self, text: str | bytes, limit: int = 12000) -> str:
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", errors="replace")
+        if len(text) <= limit:
+            return text
+        return text[:limit] + "\n... output truncated ..."

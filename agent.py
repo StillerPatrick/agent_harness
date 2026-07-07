@@ -1,5 +1,10 @@
 import json
 import inspect
+import os
+import re
+import shutil
+import sys
+import textwrap
 from collections.abc import Callable, Iterable
 from typing import Any, get_origin
 
@@ -24,6 +29,7 @@ class Agent:
         self.system_prompt = system_prompt
         self.tools = self._normalize_tools(tools)
         self.verbose = verbose
+        self._use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         self.memory = [
             {
                 "role": "system",
@@ -212,37 +218,42 @@ class Agent:
             return str(result)
 
     def _print_user_message(self, content: str) -> None:
-        print("\n" + "=" * 72)
-        print("USER")
-        print("-" * 72)
-        print(content)
+        self._print_panel("Task", content)
 
     def _print_turn_start(self, iteration: int, max_iterations: int) -> None:
-        print("\n" + "=" * 72)
-        print(f"TURN {iteration}/{max_iterations} | model={self.model_name}")
-        print("=" * 72)
+        content = f"Turn {iteration:02d}/{max_iterations:02d} | model {self.model_name}"
+        self._print_panel("Trace", content, compact=True)
 
     def _print_assistant_message(self, content: str) -> None:
-        print("\nASSISTANT")
-        print("-" * 72)
-        print(content or "(no text content)")
+        self._print_panel("Action", content or "(no text content)")
 
     def _print_tool_call(self, tool_call: Any) -> None:
         name = tool_call.function.name
-        arguments = self._format_json(tool_call.function.arguments or "{}")
+        arguments = self._parse_json(tool_call.function.arguments or "{}")
 
-        print("\nTOOL CALL")
-        print("-" * 72)
-        print(f"id:   {tool_call.id}")
-        print(f"name: {name}")
-        print("args:")
-        print(arguments)
+        content = "\n".join(
+            [
+                self._muted(f"id {tool_call.id}"),
+                self._summarize_mapping(arguments),
+            ]
+        )
+        self._print_panel(f"Tool Action: {name}", content, compact=True)
 
     def _print_tool_result(self, tool_call: Any, result: str) -> None:
-        print("\nTOOL RESULT")
-        print("-" * 72)
-        print(f"tool_call_id: {tool_call.id}")
-        print(self._format_json(result))
+        parsed_result = self._parse_json(result)
+        content = "\n".join(
+            [
+                self._muted(f"id {tool_call.id}"),
+                self._summarize_tool_result(parsed_result),
+            ]
+        )
+        self._print_panel("Trace Result", content, compact=True)
+
+    def _parse_json(self, value: str) -> Any:
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
 
     def _format_json(self, value: str) -> str:
         try:
@@ -250,3 +261,138 @@ class Agent:
         except json.JSONDecodeError:
             return value
         return json.dumps(parsed, ensure_ascii=False, indent=2)
+
+    def _summarize_mapping(self, value: Any) -> str:
+        if not isinstance(value, dict):
+            return self._short_text(str(value))
+
+        if not value:
+            return self._muted("no arguments")
+
+        parts = []
+        for key, item in value.items():
+            parts.append(f"{key}={self._short_value(item)}")
+        return " | ".join(parts)
+
+    def _summarize_tool_result(self, value: Any) -> str:
+        if not isinstance(value, dict):
+            return self._short_text(str(value))
+
+        if value.get("error"):
+            return f"error={self._short_value(value['error'])}"
+
+        summary = []
+        if "exit_code" in value:
+            summary.append(f"exit_code={value.get('exit_code')}")
+        if value.get("timed_out") is True:
+            summary.append("timed_out=true")
+        if value.get("saved") is True:
+            summary.append("saved=true")
+        if value.get("loaded") is True:
+            summary.append("loaded=true")
+        if value.get("created") is True:
+            summary.append("created=true")
+        if "path" in value:
+            summary.append(f"path={self._short_value(value['path'])}")
+        if "cwd" in value:
+            summary.append(f"cwd={self._short_value(value['cwd'])}")
+        if "results" in value and isinstance(value["results"], list):
+            summary.append(f"results={len(value['results'])}")
+        if "replacements" in value:
+            summary.append(f"replacements={value['replacements']}")
+        if "characters" in value:
+            summary.append(f"characters={value['characters']}")
+        if "stdout" in value and value["stdout"]:
+            summary.append(f"stdout={self._short_value(value['stdout'])}")
+        if "stderr" in value and value["stderr"]:
+            summary.append(f"stderr={self._short_value(value['stderr'])}")
+        if value.get("warnings"):
+            summary.append(f"warnings={len(value['warnings'])}")
+
+        return " | ".join(summary) or "ok"
+
+    def _short_value(self, value: Any, limit: int = 96) -> str:
+        if isinstance(value, list):
+            return f"[{len(value)} items]"
+        if isinstance(value, dict):
+            return f"{{{len(value)} keys}}"
+        return self._short_text(str(value), limit)
+
+    def _short_text(self, text: str, limit: int = 96) -> str:
+        text = " ".join(text.split())
+        if len(text) <= limit:
+            return text
+        return text[: limit - 3].rstrip() + "..."
+
+    def _print_panel(self, title: str, content: str, compact: bool = False) -> None:
+        width = self._terminal_width()
+        body = content.rstrip() if content else ""
+        inner_width = width - 4
+
+        print()
+        print(self._top_border(title, width))
+        if body:
+            lines = self._wrap_text(body, inner_width).splitlines()
+            for line in lines:
+                print(self._panel_line(line, inner_width))
+        print(self._bottom_border(width))
+
+    def _terminal_width(self) -> int:
+        return min(shutil.get_terminal_size((88, 24)).columns, 96)
+
+    def _wrap_text(self, content: str, width: int | None = None) -> str:
+        width = width or self._terminal_width()
+        wrapped_lines = []
+        for line in content.splitlines():
+            if not line.strip():
+                wrapped_lines.append("")
+                continue
+            wrapped_lines.extend(
+                textwrap.wrap(
+                    line,
+                    width=width,
+                    break_long_words=True,
+                    break_on_hyphens=False,
+                )
+                or [""]
+            )
+        return "\n".join(wrapped_lines)
+
+    def _indent(self, content: str) -> str:
+        return textwrap.indent(content, "  ")
+
+    def _subtle_label(self, text: str) -> str:
+        return self._muted(text.title())
+
+    def _top_border(self, title: str, width: int) -> str:
+        max_title_width = max(1, width - 6)
+        title = self._short_text(title, max_title_width)
+        label = f" {title} "
+        remaining = max(0, width - len(label) - 2)
+        return self._border("+" + label + ("-" * remaining) + "+")
+
+    def _bottom_border(self, width: int) -> str:
+        return self._border("+" + ("-" * (width - 2)) + "+")
+
+    def _panel_line(self, content: str, width: int) -> str:
+        visible_length = self._visible_len(content)
+        padding = " " * max(0, width - visible_length)
+        return f"{self._border('|')} {content}{padding} {self._border('|')}"
+
+    def _visible_len(self, text: str) -> int:
+        return len(re.sub(r"\033\[[0-9;]*m", "", text))
+
+    def _border(self, text: str) -> str:
+        if not self._use_color:
+            return text
+        return f"\033[38;5;29m{text}\033[0m"
+
+    def _accent(self, text: str) -> str:
+        if not self._use_color:
+            return text
+        return f"\033[1;38;5;47m{text}\033[0m"
+
+    def _muted(self, text: str) -> str:
+        if not self._use_color:
+            return text
+        return f"\033[38;5;65m{text}\033[0m"

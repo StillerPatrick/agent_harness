@@ -1,13 +1,18 @@
 import os
+import re
+import shutil
 import sys
+import textwrap
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
 from agent import Agent
-from tools import FileTools, web_search
+from tools import CliTools, FileTools, web_search
 
+
+APP_NAME = "Agent Harness"
 
 DEFAULT_SYSTEM_PROMPT = """
 You are a small coding harness assistant.
@@ -19,6 +24,8 @@ Use load_file before editing an existing file.
 Use create_folder before saving files into a new folder.
 Use edit_file to modify loaded file context.
 Use save_file to write changes to disk.
+Use run_cli_command for project-local shell commands, tests, and checks.
+Prefer short, bounded commands and inspect stdout, stderr, and exit_code.
 Keep answers concise and mention files you changed.
 """.strip()
 
@@ -40,6 +47,7 @@ class Harness:
         self.task_count = 0
         self.tasks: list[str] = []
         self.file_tools = FileTools(self.workspace_root)
+        self.cli_tools = CliTools(self.workspace_root)
         self.agent = Agent(
             model=client or OpenAI(),
             system_prompt=system_prompt,
@@ -49,6 +57,7 @@ class Harness:
                 self.file_tools.create_folder,
                 self.file_tools.edit_file,
                 self.file_tools.save_file,
+                self.cli_tools.run_cli_command,
             ],
             model_name=model_name,
             verbose=verbose,
@@ -95,21 +104,104 @@ class Harness:
         }
 
 
+def print_welcome(workspace_root: Path, model_name: str) -> None:
+    width = min(shutil.get_terminal_size((82, 24)).columns, 96)
+    subtitle = "A focused workspace for web research, file edits, and small tasks."
+    lines = [
+        _accent(APP_NAME),
+        subtitle,
+        "",
+        f"Model      {model_name}",
+        f"Workspace  {workspace_root}",
+        "",
+        "Start with a task, keep adding follow-ups, and use /exit when you are done.",
+    ]
+
+    print()
+    print(_top_border("Welcome", width))
+    for line in lines:
+        for wrapped_line in _wrap_text(line, width - 4):
+            print(_panel_line(wrapped_line, width - 4))
+    print(_bottom_border(width))
+
+
+def _prompt() -> str:
+    return "\n" + _border("Task") + _muted(" > ")
+
+
+def _supports_color() -> bool:
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _top_border(title: str, width: int) -> str:
+    max_title_width = max(1, width - 6)
+    if len(title) > max_title_width:
+        title = title[: max_title_width - 3].rstrip() + "..."
+    label = f" {title} "
+    remaining = max(0, width - len(label) - 2)
+    return _border("+" + label + ("-" * remaining) + "+")
+
+
+def _bottom_border(width: int) -> str:
+    return _border("+" + ("-" * (width - 2)) + "+")
+
+
+def _panel_line(content: str, width: int) -> str:
+    visible_length = _visible_len(content)
+    padding = " " * max(0, width - visible_length)
+    return f"{_border('|')} {content}{padding} {_border('|')}"
+
+
+def _wrap_text(content: str, width: int) -> list[str]:
+    if not content.strip():
+        return [""]
+    return textwrap.wrap(
+        content,
+        width=width,
+        break_long_words=True,
+        break_on_hyphens=False,
+    ) or [""]
+
+
+def _visible_len(text: str) -> int:
+    return len(re.sub(r"\033\[[0-9;]*m", "", text))
+
+
+def _border(text: str) -> str:
+    if not _supports_color():
+        return text
+    return f"\033[38;5;29m{text}\033[0m"
+
+
+def _accent(text: str) -> str:
+    if not _supports_color():
+        return text
+    return f"\033[1;38;5;47m{text}\033[0m"
+
+
+def _muted(text: str) -> str:
+    if not _supports_color():
+        return text
+    return f"\033[38;5;65m{text}\033[0m"
+
+
 def main() -> None:
     load_dotenv()
     if not os.environ.get("OPENAI_API_KEY"):
         raise RuntimeError("Please set OPENAI_API_KEY before running the harness.")
 
-    harness = Harness(workspace_root=Path.cwd())
+    workspace_root = Path.cwd()
+    harness = Harness(workspace_root=workspace_root)
     prompt = " ".join(sys.argv[1:]).strip()
     if prompt:
         harness.add_task(prompt)
         return
 
-    print("Agent harness started. Enter a task, or 'exit' to quit.")
+    print_welcome(workspace_root, harness.agent.model_name)
     while True:
-        prompt = input("\nTask: ").strip()
-        if prompt.lower() in {"exit", "quit", "q"}:
+        prompt = input(_prompt()).strip()
+        if prompt.lower() == "/exit":
+            print("\nSession closed.")
             break
         if not prompt:
             continue

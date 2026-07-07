@@ -3,8 +3,8 @@
 A tiny Python agent harness built on the OpenAI chat completions API.
 
 The project keeps the core agent loop small while adding a practical harness layer
-with web search, file loading, file editing, file saving, folder creation, CLI task
-input, and retained multi-task context.
+with web search, file loading, file editing, file saving, folder creation,
+workspace command execution, CLI task input, and retained multi-task context.
 
 ## Features
 
@@ -16,6 +16,8 @@ input, and retained multi-task context.
   - `create_folder`
   - `edit_file`
   - `save_file`
+- Workspace-scoped CLI command tool:
+  - `run_cli_command`
 - Harness API for adding follow-up tasks into the same agent context
 
 ## Setup
@@ -71,5 +73,5 @@ prior conversation, tool calls, and loaded file context.
 
 ## Notes
 
-File tools are scoped to the current workspace root. They refuse paths outside the
-workspace to keep edits contained.
+File tools and CLI command working directories are scoped to the current workspace
+root. Commands return stdout, stderr, exit code, duration, and timeout status.
