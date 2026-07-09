@@ -3,14 +3,17 @@
 A tiny Python agent harness built on the OpenAI chat completions API.
 
 The project keeps the core agent loop small while adding a practical harness layer
-with web search, file loading, file editing, file saving, folder creation,
-workspace command execution, CLI task input, and retained multi-task context.
+with web search, website fetching, file loading, file editing, file saving,
+folder creation, workspace command execution, subagent delegation, CLI task
+input, and retained multi-task context.
 
 ## Features
 
 - Chat-completions agent loop with tool calling
-- CLI trace output for turns, tool calls, and tool results
+- Reddit-like CLI thread output for turns, tool calls, subagents, and tool results
 - Web search tool using DuckDuckGo Instant Answer with DuckDuckGo Lite fallback
+- URL fetch tool for reading specific web pages:
+  - `fetch_url`
 - Workspace-scoped file tools:
   - `load_file`
   - `create_folder`
@@ -18,6 +21,8 @@ workspace command execution, CLI task input, and retained multi-task context.
   - `save_file`
 - Workspace-scoped CLI command tool:
   - `run_cli_command`
+- Synchronous subagent tool:
+  - `spawn_subagent`
 - Harness API for adding follow-up tasks into the same agent context
 
 ## Setup
@@ -43,6 +48,8 @@ Start the interactive harness:
 ```bash
 python3 harness.py
 ```
+
+Use `/exit` to leave the interactive harness.
 
 Or pass a single task:
 
@@ -75,3 +82,5 @@ prior conversation, tool calls, and loaded file context.
 
 File tools and CLI command working directories are scoped to the current workspace
 root. Commands return stdout, stderr, exit code, duration, and timeout status.
+Subagents run with isolated conversation memory, receive the same base tools as
+the main agent, and are capped by a configurable delegation depth.

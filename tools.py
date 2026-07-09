@@ -85,6 +85,90 @@ def web_search(query: str, max_results: int = 3) -> dict[str, Any]:
     return output
 
 
+def fetch_url(url: str, max_characters: int = 12000) -> dict[str, Any]:
+    """
+    Fetch a specific HTTP or HTTPS URL and return readable page text. Use this
+    after web_search when you need to inspect a result page directly.
+    """
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme not in {"http", "https"}:
+        return {
+            "url": url,
+            "error": "Only http and https URLs can be fetched.",
+        }
+
+    max_characters = max(1000, min(max_characters, 30000))
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "agent-harness-test/1.0"},
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw_content = response.read(max_characters * 4)
+            final_url = response.geturl()
+            status = response.status
+            content_type = response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        return {
+            "url": url,
+            "status": exc.code,
+            "error": f"HTTP request failed: {exc.reason}",
+        }
+    except urllib.error.URLError as exc:
+        return {
+            "url": url,
+            "error": f"URL request failed: {exc}",
+        }
+    except TimeoutError as exc:
+        return {
+            "url": url,
+            "error": f"URL request timed out: {exc}",
+        }
+
+    encoding = _encoding_from_content_type(content_type) or "utf-8"
+    decoded_content = raw_content.decode(encoding, errors="replace")
+    if "html" in content_type.lower():
+        parser = ReadableHTMLParser()
+        parser.feed(decoded_content)
+        title = parser.title
+        text = parser.text()
+    else:
+        title = ""
+        text = decoded_content
+
+    text = _clean_whitespace(text)
+    truncated = len(text) > max_characters
+    if truncated:
+        text = text[:max_characters].rstrip()
+
+    return {
+        "url": final_url,
+        "status": status,
+        "content_type": content_type,
+        "title": title,
+        "text": text,
+        "characters": len(text),
+        "truncated": truncated,
+    }
+
+
+def _encoding_from_content_type(content_type: str) -> str | None:
+    match = re.search(r"charset=([\w.-]+)", content_type, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _clean_whitespace(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        cleaned = re.sub(r"\s+", " ", line).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return "\n".join(lines)
+
+
 def _duckduckgo_lite_search(query: str, max_results: int) -> dict[str, Any]:
     params = urllib.parse.urlencode({"q": query})
     request = urllib.request.Request(
@@ -160,7 +244,47 @@ class DuckDuckGoLiteParser(HTMLParser):
         return href
 
 
+class ReadableHTMLParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.title = ""
+        self._title_parts: list[str] = []
+        self._text_parts: list[str] = []
+        self._skip_depth = 0
+        self._capture_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript", "svg"}:
+            self._skip_depth += 1
+        if tag == "title":
+            self._capture_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style", "noscript", "svg"} and self._skip_depth:
+            self._skip_depth -= 1
+        if tag == "title":
+            self._capture_title = False
+            self.title = unescape(" ".join(self._title_parts).strip())
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+
+        text = data.strip()
+        if not text:
+            return
+
+        if self._capture_title:
+            self._title_parts.append(text)
+        else:
+            self._text_parts.append(text)
+
+    def text(self) -> str:
+        return unescape("\n".join(self._text_parts))
+
+
 TOOLS = {
+    "fetch_url": fetch_url,
     "web_search": web_search,
 }
 

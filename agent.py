@@ -20,6 +20,12 @@ class Agent:
         tools: dict[str, Callable[..., Any]] | Iterable[Callable[..., Any]] | None = None,
         model_name: str = "gpt-4o-mini",
         verbose: bool = False,
+        allow_subagents: bool = False,
+        subagent_depth: int = 0,
+        max_subagent_depth: int = 2,
+        subagent_max_iterations: int = 8,
+        subagent_verbose: bool = False,
+        trace_callback: Callable[[dict[str, Any]], None] | None = None,
     ):
         """
         Constructor of the Agent runtime
@@ -27,8 +33,17 @@ class Agent:
         self.model = model
         self.model_name = model_name
         self.system_prompt = system_prompt
-        self.tools = self._normalize_tools(tools)
+        self.base_tools = self._normalize_tools(tools)
+        self.tools = dict(self.base_tools)
         self.verbose = verbose
+        self.allow_subagents = allow_subagents
+        self.subagent_depth = subagent_depth
+        self.max_subagent_depth = max_subagent_depth
+        self.subagent_max_iterations = subagent_max_iterations
+        self.subagent_verbose = subagent_verbose
+        self.trace_callback = trace_callback
+        if self.allow_subagents and self.subagent_depth < self.max_subagent_depth:
+            self.tools["spawn_subagent"] = self.spawn_subagent
         self._use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         self.memory = [
             {
@@ -63,10 +78,17 @@ class Agent:
         )
         if show_trace:
             self._print_user_message(user_prompt)
+        self._emit_trace("task", content=user_prompt)
 
         for iteration in range(1, max_iterations + 1):
             if show_trace:
                 self._print_turn_start(iteration, max_iterations)
+            self._emit_trace(
+                "turn",
+                iteration=iteration,
+                max_iterations=max_iterations,
+                model=self.model_name,
+            )
 
             request = {
                 "model": self.model_name,
@@ -88,18 +110,37 @@ class Agent:
             if not message.tool_calls:
                 if show_trace:
                     self._print_assistant_message(message.content or "")
+                self._emit_trace("assistant", content=message.content or "")
                 return message.content or ""
 
             if show_trace and message.content:
                 self._print_assistant_message(message.content)
+            if message.content:
+                self._emit_trace("assistant", content=message.content)
 
             for tool_call in message.tool_calls:
                 if show_trace:
                     self._print_tool_call(tool_call)
+                self._emit_trace(
+                    "tool_call",
+                    tool_call_id=tool_call.id,
+                    name=tool_call.function.name,
+                    summary=self._summarize_mapping(
+                        self._parse_json(tool_call.function.arguments or "{}")
+                    ),
+                )
                 result = self._execute_tool_call(tool_call)
                 serialized_result = self._serialize_tool_result(result)
                 if show_trace:
                     self._print_tool_result(tool_call, serialized_result)
+                self._emit_trace(
+                    "tool_result",
+                    tool_call_id=tool_call.id,
+                    name=tool_call.function.name,
+                    summary=self._summarize_tool_result(
+                        self._parse_json(serialized_result)
+                    ),
+                )
                 self.memory.append({
                     "role": "tool",
                     "tool_call_id": tool_call.id,
@@ -126,6 +167,85 @@ class Agent:
         for tool in tools:
             normalized[tool.__name__] = tool
         return normalized
+
+    def spawn_subagent(
+        self,
+        system_prompt: str,
+        task: str,
+        max_iterations: int = 8,
+    ) -> dict[str, Any]:
+        """
+        Spawn a synchronous subagent for a focused subtask. Provide the subagent
+        system prompt and the task it should complete. The main agent waits for
+        the subagent to finish and receives only the final result.
+        """
+        if self.subagent_depth >= self.max_subagent_depth:
+            return {
+                "error": "Maximum subagent depth reached.",
+                "depth": self.subagent_depth,
+                "max_depth": self.max_subagent_depth,
+            }
+
+        max_iterations = max(1, min(max_iterations, self.subagent_max_iterations))
+        self._emit_trace(
+            "subagent_start",
+            system_prompt=system_prompt,
+            task=task,
+            max_iterations=max_iterations,
+        )
+        subagent = Agent(
+            model=self.model,
+            system_prompt=system_prompt,
+            tools=self.base_tools,
+            model_name=self.model_name,
+            verbose=self.subagent_verbose,
+            allow_subagents=self.allow_subagents,
+            subagent_depth=self.subagent_depth + 1,
+            max_subagent_depth=self.max_subagent_depth,
+            subagent_max_iterations=self.subagent_max_iterations,
+            subagent_verbose=self.subagent_verbose,
+            trace_callback=self.trace_callback,
+        )
+
+        try:
+            output = subagent.run(task, max_iterations=max_iterations)
+            self._emit_trace(
+                "subagent_finish",
+                status="completed",
+                depth=subagent.subagent_depth,
+                output=output,
+            )
+            return {
+                "subagent": "completed",
+                "depth": subagent.subagent_depth,
+                "iterations_limit": max_iterations,
+                "messages": len(subagent.memory),
+                "output": output,
+            }
+        except Exception as exc:
+            self._emit_trace(
+                "subagent_finish",
+                status="failed",
+                depth=subagent.subagent_depth,
+                error=str(exc),
+            )
+            return {
+                "subagent": "failed",
+                "depth": subagent.subagent_depth,
+                "iterations_limit": max_iterations,
+                "error": str(exc),
+            }
+
+    def _emit_trace(self, event_type: str, **payload: Any) -> None:
+        if self.trace_callback is None:
+            return
+
+        event = {
+            "type": event_type,
+            "depth": self.subagent_depth,
+            **payload,
+        }
+        self.trace_callback(event)
 
     def _tool_schemas(self) -> list[dict[str, Any]]:
         """
@@ -282,8 +402,14 @@ class Agent:
             return f"error={self._short_value(value['error'])}"
 
         summary = []
+        if "subagent" in value:
+            summary.append(f"subagent={value.get('subagent')}")
+        if "depth" in value:
+            summary.append(f"depth={value.get('depth')}")
         if "exit_code" in value:
             summary.append(f"exit_code={value.get('exit_code')}")
+        if "status" in value:
+            summary.append(f"status={value.get('status')}")
         if value.get("timed_out") is True:
             summary.append("timed_out=true")
         if value.get("saved") is True:
@@ -296,6 +422,10 @@ class Agent:
             summary.append(f"path={self._short_value(value['path'])}")
         if "cwd" in value:
             summary.append(f"cwd={self._short_value(value['cwd'])}")
+        if "url" in value:
+            summary.append(f"url={self._short_value(value['url'])}")
+        if "title" in value and value["title"]:
+            summary.append(f"title={self._short_value(value['title'])}")
         if "results" in value and isinstance(value["results"], list):
             summary.append(f"results={len(value['results'])}")
         if "replacements" in value:
@@ -306,6 +436,8 @@ class Agent:
             summary.append(f"stdout={self._short_value(value['stdout'])}")
         if "stderr" in value and value["stderr"]:
             summary.append(f"stderr={self._short_value(value['stderr'])}")
+        if "output" in value and value["output"]:
+            summary.append(f"output={self._short_value(value['output'])}")
         if value.get("warnings"):
             summary.append(f"warnings={len(value['warnings'])}")
 
@@ -325,17 +457,48 @@ class Agent:
         return text[: limit - 3].rstrip() + "..."
 
     def _print_panel(self, title: str, content: str, compact: bool = False) -> None:
-        width = self._terminal_width()
+        author, flair = self._comment_identity(title)
         body = content.rstrip() if content else ""
-        inner_width = width - 4
+        header_prefix, body_prefix = self._comment_prefixes()
+        width = self._terminal_width() - self._visible_len(body_prefix)
+        width = max(24, width)
 
         print()
-        print(self._top_border(title, width))
+        print(f"{header_prefix}{self._accent(author)} {self._muted('·')} {self._muted(flair)}")
         if body:
-            lines = self._wrap_text(body, inner_width).splitlines()
+            lines = self._wrap_text(body, width).splitlines()
             for line in lines:
-                print(self._panel_line(line, inner_width))
-        print(self._bottom_border(width))
+                print(f"{body_prefix}{line}")
+
+    def _comment_identity(self, title: str) -> tuple[str, str]:
+        if title == "Task":
+            if self.subagent_depth == 0:
+                return "u/you", "task"
+            return f"u/subagent_{self.subagent_depth}", "task"
+        if title == "Action":
+            return self._agent_username(), "answer"
+        if title == "Trace":
+            return self._agent_username(), "thinking"
+        if title.startswith("Tool Action: "):
+            return self._agent_username(), title.replace("Tool Action: ", "calls ")
+        if title == "Trace Result":
+            return "u/tool", "result"
+        return self._agent_username(), title.lower()
+
+    def _agent_username(self) -> str:
+        if self.subagent_depth == 0:
+            return "u/main_agent"
+        return f"u/subagent_{self.subagent_depth}"
+
+    def _comment_prefixes(self) -> tuple[str, str]:
+        if self.subagent_depth == 0:
+            return "", f"{self._muted('|')} "
+
+        indent = "    " * self.subagent_depth
+        return (
+            f"{indent}{self._muted('|--')} ",
+            f"{indent}{self._muted('|  ')} ",
+        )
 
     def _terminal_width(self) -> int:
         return min(shutil.get_terminal_size((88, 24)).columns, 96)

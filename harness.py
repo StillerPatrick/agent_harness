@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from agent import Agent
-from tools import CliTools, FileTools, web_search
+from tools import CliTools, FileTools, fetch_url, web_search
 
 
 APP_NAME = "Agent Harness"
@@ -20,12 +20,21 @@ Use web_search whenever the answer may require current, recent, external, or
 factual information that is not already present in the conversation.
 If web_search returns no results or warnings, say that the search did not return
 usable results instead of guessing from memory.
+Use fetch_url to read a specific web page after finding or receiving its URL.
 Use load_file before editing an existing file.
 Use create_folder before saving files into a new folder.
 Use edit_file to modify loaded file context.
 Use save_file to write changes to disk.
 Use run_cli_command for project-local shell commands, tests, and checks.
 Prefer short, bounded commands and inspect stdout, stderr, and exit_code.
+Use spawn_subagent to orchestrate focused subtasks that would otherwise add too
+much detail to your own context.
+For web-heavy work, prefer spawning a subagent that uses web_search and fetch_url
+to inspect sources, then summarizes only the parts needed for the main task.
+Give each subagent a narrow system_prompt and a clear task. Ask it to return a
+concise, source-aware summary instead of raw page text.
+Wait for the subagent result, then use its final output to continue the main
+task.
 Keep answers concise and mention files you changed.
 """.strip()
 
@@ -42,6 +51,7 @@ class Harness:
         model_name: str = "gpt-5.4-mini",
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         verbose: bool = True,
+        max_subagent_depth: int = 2,
     ):
         self.workspace_root = Path(workspace_root).resolve()
         self.task_count = 0
@@ -53,6 +63,7 @@ class Harness:
             system_prompt=system_prompt,
             tools=[
                 web_search,
+                fetch_url,
                 self.file_tools.load_file,
                 self.file_tools.create_folder,
                 self.file_tools.edit_file,
@@ -61,6 +72,9 @@ class Harness:
             ],
             model_name=model_name,
             verbose=verbose,
+            allow_subagents=True,
+            max_subagent_depth=max_subagent_depth,
+            subagent_verbose=verbose,
         )
 
     def run(
@@ -191,8 +205,8 @@ def main() -> None:
         raise RuntimeError("Please set OPENAI_API_KEY before running the harness.")
 
     workspace_root = Path.cwd()
-    harness = Harness(workspace_root=workspace_root)
     prompt = " ".join(sys.argv[1:]).strip()
+    harness = Harness(workspace_root=workspace_root, verbose=True)
     if prompt:
         harness.add_task(prompt)
         return
